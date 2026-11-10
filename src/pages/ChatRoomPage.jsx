@@ -4,11 +4,12 @@ import { useAuth } from '../contexts/AuthContext';
 import { useNotification } from '../contexts/NotificationContext';
 import {
   fetchMessages, sendMessage, uploadChatImage, supabase,
+  adminResetMessages, broadcastMessagesReset, SYSTEM_CHANNEL, RESET_EVENT,
 } from '../utils/supabaseClient';
 import MessageBubble from '../components/MessageBubble';
 import ImageUploader from '../components/ImageUploader';
 import Toast from '../components/Toast';
-import { ArrowLeft, Send, EyeOff, Eye, Bell, BellOff, Users, ChevronDown, X } from 'lucide-react';
+import { ArrowLeft, Send, EyeOff, Eye, Bell, BellOff, Users, ChevronDown, X, Trash2 } from 'lucide-react';
 import { EMOJI_COLORS } from '../constants/emoji';
 const DEFAULT_MY_COLOR = '#1e3a5f';
 const EMOJI_KEY = 'hwadam-profile-emoji';
@@ -17,7 +18,7 @@ export default function ChatRoomPage() {
   const { roomId }  = useParams();
   const { state }   = useLocation();
   const navigate    = useNavigate();
-  const { user, profile } = useAuth();
+  const { user, profile, isAdmin } = useAuth();
   const { notifEnabled, toggleNotifications } = useNotification();
 
   const [messages, setMessages]         = useState([]);
@@ -31,6 +32,7 @@ export default function ChatRoomPage() {
   const [loadingMore, setLoadingMore]   = useState(false);
   const [unreadNew, setUnreadNew]       = useState(0);
   const [replyTo, setReplyTo]           = useState(null);
+  const [resetting, setResetting]       = useState(false);
 
   const profileEmoji  = state?.profileEmoji ?? localStorage.getItem(EMOJI_KEY) ?? null;
   const myBubbleColor = EMOJI_COLORS[profileEmoji] ?? DEFAULT_MY_COLOR;
@@ -39,6 +41,7 @@ export default function ChatRoomPage() {
   const mainRef         = useRef(null);
   const inputRef        = useRef(null);
   const channelRef      = useRef(null);
+  const systemChRef     = useRef(null);
   const profileCacheRef = useRef({});
   const justLoadedMore  = useRef(false);
   const isInitialLoad   = useRef(true);
@@ -147,6 +150,48 @@ export default function ChatRoomPage() {
       supabase.removeChannel(channel);
     };
   }, [roomId, profile?.id, user?.id, addToast]);
+
+  // ─── 운영자 메시지 초기화 ──────────────────────────────────
+  const clearLocalMessages = useCallback(() => {
+    setMessages([]);
+    setHasMore(false);
+    setReplyTo(null);
+    setUnreadNew(0);
+    oldestTsRef.current = null;
+  }, []);
+
+  // 다른 운영자가 초기화하면 내 화면도 비움 (전체 초기화 or 이 방 초기화)
+  useEffect(() => {
+    const ch = supabase
+      .channel(SYSTEM_CHANNEL)
+      .on('broadcast', { event: RESET_EVENT }, ({ payload }) => {
+        if (payload?.roomId && payload.roomId !== roomId) return;
+        clearLocalMessages();
+        addToast('운영자가 메시지를 초기화했습니다.', 'info');
+      })
+      .subscribe();
+    systemChRef.current = ch;
+    return () => {
+      systemChRef.current = null;
+      supabase.removeChannel(ch);
+    };
+  }, [roomId, addToast, clearLocalMessages]);
+
+  async function handleAdminReset() {
+    if (!isAdmin || resetting) return;
+    if (!window.confirm('이 방의 모든 메시지를 삭제할까요?\n(계정은 유지되며, 되돌릴 수 없습니다)')) return;
+    setResetting(true);
+    try {
+      const count = await adminResetMessages(roomId);
+      clearLocalMessages();
+      broadcastMessagesReset(roomId, systemChRef.current).catch(() => {});
+      addToast(`메시지 ${count}개를 삭제했습니다.`, 'info');
+    } catch (err) {
+      addToast(`초기화 실패: ${err.message}`, 'error');
+    } finally {
+      setResetting(false);
+    }
+  }
 
   // ─── 스크롤 위치 감지 ──────────────────────────────────────
   useEffect(() => {
@@ -287,6 +332,13 @@ export default function ChatRoomPage() {
             {onlineCount}명 접속 중
           </p>
         </div>
+        {isAdmin && (
+          <button onClick={handleAdminReset} disabled={resetting}
+            title="이 방 메시지 초기화 (운영자)"
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-red-400 hover:bg-zinc-800 disabled:opacity-40 transition-colors">
+            <Trash2 className="w-4 h-4" />
+          </button>
+        )}
         <button onClick={toggleNotifications}
           className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors">
           {notifEnabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}

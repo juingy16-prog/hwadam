@@ -143,6 +143,53 @@ export async function sendMessage({ roomId, senderId, content, imageUrl, isPriva
   return data;
 }
 
+// ─── Admin Helpers ─────────────────────────────────────────────
+
+/** 모든 채팅방 클라이언트가 구독하는 시스템 브로드캐스트 채널 */
+export const SYSTEM_CHANNEL = 'hwadam:system';
+export const RESET_EVENT    = 'messages_reset';
+
+/** 현재 로그인 유저가 운영자인지 (admin.sql 미적용 시 false) */
+export async function checkIsAdmin() {
+  const { data, error } = await supabase.rpc('is_admin');
+  if (error) return false;
+  return data === true;
+}
+
+/**
+ * 운영자 전용 — 메시지 초기화 (계정은 유지)
+ * @param {string|null} roomId  null 이면 전체 방
+ * @returns {Promise<number>} 삭제된 메시지 수
+ */
+export async function adminResetMessages(roomId = null) {
+  const { data, error } = await supabase.rpc('admin_reset_messages', { target_room: roomId });
+  if (error) throw error;
+  return data ?? 0;
+}
+
+/**
+ * 접속 중인 다른 사용자들 화면에서도 메시지를 비우도록 알림.
+ * 이미 구독 중인 시스템 채널이 있으면 그걸 쓰고, 없으면 잠깐 열었다 닫음.
+ */
+export async function broadcastMessagesReset(roomId = null, existingChannel = null) {
+  const payload = { type: 'broadcast', event: RESET_EVENT, payload: { roomId } };
+  if (existingChannel) { await existingChannel.send(payload); return; }
+
+  const ch = supabase.channel(SYSTEM_CHANNEL);
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timeout')), 5000);
+      ch.subscribe((status) => {
+        if (status === 'SUBSCRIBED') { clearTimeout(timer); resolve(); }
+        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') { clearTimeout(timer); reject(new Error(status)); }
+      });
+    });
+    await ch.send(payload);
+  } finally {
+    supabase.removeChannel(ch);
+  }
+}
+
 // ─── Storage Helpers ───────────────────────────────────────────
 
 const BUCKET = 'chat-images';

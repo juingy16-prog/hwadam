@@ -2,8 +2,8 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotification } from '../contexts/NotificationContext';
-import { getOrCreateRoom, supabase } from '../utils/supabaseClient';
-import { Bell, BellOff, LogOut, X } from 'lucide-react';
+import { getOrCreateRoom, supabase, adminResetMessages, broadcastMessagesReset } from '../utils/supabaseClient';
+import { Bell, BellOff, LogOut, X, Trash2 } from 'lucide-react';
 import { EMOJI_LIST, EMOJI_COLORS } from '../constants/emoji';
 
 const RECENT_KEY = 'hwadam-recent-rooms';
@@ -19,7 +19,7 @@ function saveRecent(list) {
 }
 
 export default function LobbyPage() {
-  const { user, profile, logout } = useAuth();
+  const { user, profile, isAdmin, logout } = useAuth();
   const { notifEnabled, toggleNotifications } = useNotification();
   const navigate = useNavigate();
 
@@ -27,6 +27,7 @@ export default function LobbyPage() {
   const [error, setError]       = useState('');
   const [loading, setLoading]   = useState(false);
   const [recentRooms, setRecentRooms] = useState(loadRecent);
+  const [resetting, setResetting] = useState(false);
 
   // 프로필 이모티콘 (1 로비 선택 → 2 채팅방 말풍선 색에 반영)
   const [profileEmoji, setProfileEmoji] = useState(
@@ -76,6 +77,25 @@ export default function LobbyPage() {
 
   function handleEnter(e) { e.preventDefault(); enterRoom(code); }
 
+  // 운영자 전용 — 모든 방의 메시지 초기화 (계정·방은 유지)
+  async function handleResetAll() {
+    if (!isAdmin || resetting) return;
+    const answer = window.prompt(
+      '모든 채팅방의 메시지를 삭제합니다. 계정은 유지되며 되돌릴 수 없습니다.\n계속하려면 "초기화"를 입력하세요.'
+    );
+    if (answer?.trim() !== '초기화') return;
+    setResetting(true);
+    try {
+      const count = await adminResetMessages(null);
+      broadcastMessagesReset(null).catch(() => {});
+      window.alert(`전체 메시지 ${count}개를 삭제했습니다.`);
+    } catch (err) {
+      window.alert(`초기화 실패: ${err.message}`);
+    } finally {
+      setResetting(false);
+    }
+  }
+
   function removeRecent(roomCode, e) {
     e.stopPropagation();
     const updated = recentRooms.filter((r) => r.code !== roomCode);
@@ -97,6 +117,12 @@ export default function LobbyPage() {
       <header className="relative flex items-center justify-between px-6 py-4 border-b border-zinc-800/60">
         <h1 className="text-2xl font-bold tracking-tight text-white">HWADAM</h1>
         <div className="flex items-center gap-3">
+          {isAdmin && (
+            <button onClick={handleResetAll} disabled={resetting} title="전체 메시지 초기화 (운영자)"
+              className="p-2 rounded-lg text-zinc-400 hover:text-red-400 hover:bg-zinc-800 disabled:opacity-40 transition-colors">
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
           <button onClick={toggleNotifications} title={notifEnabled ? '알림 끄기' : '알림 켜기'}
             className="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors">
             {notifEnabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}

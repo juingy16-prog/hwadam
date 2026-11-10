@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from 'react';
-import { supabase, signIn, signUp, signOut } from '../utils/supabaseClient';
+import { supabase, signIn, signUp, signOut, checkIsAdmin } from '../utils/supabaseClient';
 
 const AuthContext = createContext(null);
 
@@ -7,9 +7,12 @@ export function AuthProvider({ children }) {
   const [user, setUser]       = useState(null);   // auth.users row
   const [profile, setProfile] = useState(null);   // public.profiles row
   const [loading, setLoading] = useState(true);
+  const [isAdmin, setIsAdmin] = useState(false);  // 운영자 여부 (admins 테이블)
 
   // 프로필 조회 — 없으면 자동 생성 (스키마 적용 전 가입자 대응)
   async function fetchProfile(userId) {
+    checkIsAdmin().then(setIsAdmin);
+
     const { data } = await supabase
       .from('profiles')
       .select('*')
@@ -47,7 +50,7 @@ export function AuthProvider({ children }) {
       (_event, session) => {
         setUser(session?.user ?? null);
         if (session?.user) fetchProfile(session.user.id);
-        else setProfile(null);
+        else { setProfile(null); setIsAdmin(false); }
       }
     );
 
@@ -68,10 +71,11 @@ export function AuthProvider({ children }) {
     await signOut();
     setUser(null);
     setProfile(null);
+    setIsAdmin(false);
   }
 
   return (
-    <AuthContext.Provider value={{ user, profile, loading, login, register, logout }}>
+    <AuthContext.Provider value={{ user, profile, isAdmin, loading, login, register, logout }}>
       {children}
     </AuthContext.Provider>
   );
