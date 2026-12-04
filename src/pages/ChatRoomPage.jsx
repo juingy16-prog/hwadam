@@ -84,9 +84,12 @@ export default function ChatRoomPage() {
   const myIdRef         = useRef(myId);
   const draftsRef       = useRef(new Map());   // 재전송용 원본 (id → draft)
   const syncingRef      = useRef(false);
+  const initialLoadedRef = useRef(false);
+  const profileRef      = useRef(profile);
 
   useEffect(() => { messagesRef.current = messages; }, [messages]);
   useEffect(() => { myIdRef.current = myId; }, [myId]);
+  useEffect(() => { profileRef.current = profile; }, [profile]);
 
   // ─── 토스트 ────────────────────────────────────────────────
   const addToast = useCallback((msg, type = 'info') => {
@@ -99,6 +102,7 @@ export default function ChatRoomPage() {
   useEffect(() => {
     let cancelled = false;
     isInitialLoad.current = true;
+    initialLoadedRef.current = false;
     setMessages([]);
     fetchMessages(roomId, PAGE_SIZE)
       .then((msgs) => {
@@ -106,13 +110,15 @@ export default function ChatRoomPage() {
         setMessages((prev) => mergeMessages(prev, msgs));
         setHasMore(msgs.length >= PAGE_SIZE);
       })
-      .catch(() => { if (!cancelled) addToast('메시지를 불러오지 못했습니다.', 'error'); });
+      .catch(() => { if (!cancelled) addToast('메시지를 불러오지 못했습니다.', 'error'); })
+      .finally(() => { if (!cancelled) initialLoadedRef.current = true; });
     return () => { cancelled = true; };
   }, [roomId, addToast]);
 
   // ─── 놓친 메시지 채우기 (재연결·화면 복귀·주기 확인 시) ────
   const syncNewer = useCallback(async () => {
-    if (syncingRef.current) return;
+    // 첫 로드가 끝나기 전엔 생략 (입장 시 같은 조회를 두 번 하지 않도록)
+    if (syncingRef.current || !initialLoadedRef.current) return;
     syncingRef.current = true;
     try {
       const confirmed = messagesRef.current.filter((m) => !m.pending && !m.failed);
@@ -144,21 +150,38 @@ export default function ChatRoomPage() {
   // ─── Realtime 구독 + Presence ───────────────────────────────
   // 내 계정 정보는 ref 로 읽어서, 로그인 정보가 늦게 와도 채널이 끊겼다 붙지 않게 함
   useEffect(() => {
-    let retryTimer;
-
     const channel = supabase
       .channel(`room:${roomId}`)
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
         async ({ new: raw }) => {
-          // 이미 확정된 메시지(내가 보낸 것 등)는 건너뜀
-          if (messagesRef.current.some((m) => m.id === raw.id && !isProvisional(m))) return;
+          // 내가 지금 보내는 중인 메시지 → 전송 응답에서 확정되므로 건너뜀
+          if (draftsRef.current.has(raw.id)) return;
+          // 이미 확정된 메시지는 건너뜀
+          const list = messagesRef.current;
+          if (list.some((m) => m.id === raw.id && !isProvisional(m))) return;
 
-          // 프로필·답장 정보까지 한 번의 조회로
+          // 보낸 사람·답장 원본을 화면에 있는 정보로 먼저 채움 → 서버 추가 조회 없이 즉시 표시
+          const prof = raw.sender_id === myIdRef.current && profileRef.current
+            ? profileRef.current
+            : list.find((m) => m.profiles?.id === raw.sender_id)?.profiles;
+          const replySrc = raw.reply_to_id ? list.find((m) => m.id === raw.reply_to_id) : null;
+
           let msg = null;
-          try { msg = await fetchMessageById(raw.id); } catch { /* fallback below */ }
-          if (!msg) msg = { ...raw, profiles: null, reply_to: null, partial: true };
+          if (prof && (!raw.reply_to_id || replySrc)) {
+            msg = {
+              ...raw,
+              profiles: prof,
+              reply_to: replySrc
+                ? { id: replySrc.id, content: replySrc.content, image_url: replySrc.image_url, profiles: replySrc.profiles }
+                : null,
+            };
+          } else {
+            // 처음 보는 사람이거나 오래된 메시지에 답장한 경우에만 서버 조회
+            try { msg = await fetchMessageById(raw.id); } catch { /* fallback below */ }
+            if (!msg) msg = { ...raw, profiles: prof ?? null, reply_to: null, partial: true };
+          }
 
           setMessages((prev) => mergeMessages(prev, [msg]));
 
@@ -178,15 +201,12 @@ export default function ChatRoomPage() {
         if (status === 'SUBSCRIBED') {
           syncNewer();   // 연결(재연결) 직후, 끊겨 있던 동안 온 메시지 채우기
           await channel.track({ userId: myIdRef.current ?? 'anon', joinedAt: Date.now() });
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          clearTimeout(retryTimer);
-          retryTimer = setTimeout(() => setChannelKey((k) => k + 1), 3000);
         }
+        // 오류 시 재연결은 Supabase 가 자체적으로 처리 (중복 재연결로 서버 부담 주지 않음)
       });
 
     channelRef.current = channel;
     return () => {
-      clearTimeout(retryTimer);
       clearTimeout(presenceTimer.current);
       supabase.removeChannel(channel);
     };
@@ -416,7 +436,7 @@ export default function ChatRoomPage() {
 
   function handleKeyDown(e) {
     // 한글 조합 중 엔터는 무시 (마지막 글자가 한 번 더 전송되는 문제 방지)
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); }
   }
 

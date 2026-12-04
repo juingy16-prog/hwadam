@@ -100,7 +100,8 @@ const MESSAGE_SELECT = `
   reply_to:reply_to_id ( id, content, image_url, profiles:sender_id ( id, nickname, avatar_url ) )
 `;
 
-const SEND_TIMEOUT_MS = 15000;
+// 서버가 잠깐 느려도(무료 플랜 깨어나는 중 등) 실패로 처리하지 않도록 넉넉하게
+const SEND_TIMEOUT_MS = 45000;
 
 /**
  * 특정 방의 최근 메시지 목록 조회 (최대 60개)
