@@ -3,16 +3,48 @@ import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotification } from '../contexts/NotificationContext';
 import {
-  fetchMessages, sendMessage, uploadChatImage, supabase,
+  fetchMessages, fetchMessagesAfter, fetchMessageById, sendMessage, uploadChatImage, supabase,
   adminResetMessages, broadcastMessagesReset, SYSTEM_CHANNEL, RESET_EVENT,
 } from '../utils/supabaseClient';
 import MessageBubble from '../components/MessageBubble';
 import ImageUploader from '../components/ImageUploader';
+import ImageViewer from '../components/ImageViewer';
 import Toast from '../components/Toast';
 import { ArrowLeft, Send, EyeOff, Eye, Bell, BellOff, Users, ChevronDown, X, Trash2 } from 'lucide-react';
 import { EMOJI_COLORS } from '../constants/emoji';
 const DEFAULT_MY_COLOR = '#1e3a5f';
 const EMOJI_KEY = 'hwadam-profile-emoji';
+const PAGE_SIZE = 60;
+const POLL_MS   = 20000;   // 실시간 연결이 조용히 죽었을 때를 대비한 보조 확인 주기
+
+// 메시지 id 를 클라이언트에서 미리 생성 → 재시도해도 서버에 한 번만 저장됨
+function newId() {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+// 아직 서버에서 확정되지 않은 메시지 (전송 중 / 실패 / 정보 일부만 받은 것)
+const isProvisional = (m) => m.pending || m.failed || m.partial;
+const sortKey = (m) => (m.pending || m.failed ? Infinity : Date.parse(m.created_at));
+
+/**
+ * 메시지 목록 합치기 — id 기준 중복 제거 + 시간순 정렬.
+ * 바뀐 게 없으면 기존 배열을 그대로 돌려줘서 불필요한 다시 그리기를 막음.
+ */
+function mergeMessages(prev, incoming) {
+  if (!incoming?.length) return prev;
+  const map = new Map(prev.map((m) => [m.id, m]));
+  let changed = false;
+  for (const m of incoming) {
+    const ex = map.get(m.id);
+    if (!ex || (isProvisional(ex) && !isProvisional(m))) { map.set(m.id, m); changed = true; }
+  }
+  if (!changed) return prev;
+  return [...map.values()].sort((a, b) => sortKey(a) - sortKey(b));
+}
 
 export default function ChatRoomPage() {
   const { roomId }  = useParams();
@@ -25,7 +57,6 @@ export default function ChatRoomPage() {
   const [text, setText]                 = useState('');
   const [privacyMode, setPrivacyMode]   = useState(false);
   const [imagePreview, setImagePreview] = useState(null);
-  const [uploading, setUploading]       = useState(false);
   const [onlineCount, setOnlineCount]   = useState(1);
   const [toasts, setToasts]             = useState([]);
   const [hasMore, setHasMore]           = useState(false);
@@ -33,102 +64,107 @@ export default function ChatRoomPage() {
   const [unreadNew, setUnreadNew]       = useState(0);
   const [replyTo, setReplyTo]           = useState(null);
   const [resetting, setResetting]       = useState(false);
+  const [viewerSrc, setViewerSrc]       = useState(null);
+  const [channelKey, setChannelKey]     = useState(0);   // 바꾸면 실시간 채널 재연결
 
   const profileEmoji  = state?.profileEmoji ?? localStorage.getItem(EMOJI_KEY) ?? null;
   const myBubbleColor = EMOJI_COLORS[profileEmoji] ?? DEFAULT_MY_COLOR;
+  const myId = profile?.id ?? user?.id ?? null;
 
   const bottomRef       = useRef(null);
   const mainRef         = useRef(null);
   const inputRef        = useRef(null);
   const channelRef      = useRef(null);
   const systemChRef     = useRef(null);
-  const profileCacheRef = useRef({});
   const justLoadedMore  = useRef(false);
   const isInitialLoad   = useRef(true);
-  const oldestTsRef     = useRef(null);
   const presenceTimer   = useRef(null);
   const isNearBottom    = useRef(true);
-  const msgRefs         = useRef({});
+  const messagesRef     = useRef([]);
+  const myIdRef         = useRef(myId);
+  const draftsRef       = useRef(new Map());   // 재전송용 원본 (id → draft)
+  const syncingRef      = useRef(false);
+
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
+  useEffect(() => { myIdRef.current = myId; }, [myId]);
 
   // ─── 토스트 ────────────────────────────────────────────────
   const addToast = useCallback((msg, type = 'info') => {
-    const id = Date.now();
+    const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, msg, type }]);
     setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 3500);
   }, []);
 
   // ─── 최초 메시지 로드 ───────────────────────────────────────
   useEffect(() => {
+    let cancelled = false;
     isInitialLoad.current = true;
-    fetchMessages(roomId)
+    setMessages([]);
+    fetchMessages(roomId, PAGE_SIZE)
       .then((msgs) => {
-        setMessages(msgs);
-        setHasMore(msgs.length >= 60);
-        if (msgs.length) oldestTsRef.current = msgs[0].created_at;
-        // 프로필 캐시 초기화
-        msgs.forEach((m) => { if (m.profiles?.id) profileCacheRef.current[m.profiles.id] = m.profiles; });
+        if (cancelled) return;
+        setMessages((prev) => mergeMessages(prev, msgs));
+        setHasMore(msgs.length >= PAGE_SIZE);
       })
-      .catch(() => addToast('메시지를 불러오지 못했습니다.', 'error'));
+      .catch(() => { if (!cancelled) addToast('메시지를 불러오지 못했습니다.', 'error'); });
+    return () => { cancelled = true; };
   }, [roomId, addToast]);
+
+  // ─── 놓친 메시지 채우기 (재연결·화면 복귀·주기 확인 시) ────
+  const syncNewer = useCallback(async () => {
+    if (syncingRef.current) return;
+    syncingRef.current = true;
+    try {
+      const confirmed = messagesRef.current.filter((m) => !m.pending && !m.failed);
+      const last = confirmed[confirmed.length - 1];
+      const newer = last
+        ? await fetchMessagesAfter(roomId, last.created_at)
+        : await fetchMessages(roomId, PAGE_SIZE);
+      if (newer.length) setMessages((prev) => mergeMessages(prev, newer));
+    } catch { /* 네트워크 오류 — 다음 기회에 다시 시도 */ }
+    finally { syncingRef.current = false; }
+  }, [roomId]);
 
   // ─── 이전 메시지 더 보기 ────────────────────────────────────
   async function loadMore() {
-    if (!hasMore || loadingMore || !oldestTsRef.current) return;
+    const oldest = messages.find((m) => !isProvisional(m));
+    if (!hasMore || loadingMore || !oldest) return;
     setLoadingMore(true);
     try {
-      const older = await fetchMessages(roomId, 60, oldestTsRef.current);
+      const older = await fetchMessages(roomId, PAGE_SIZE, oldest.created_at);
       if (older.length) {
         justLoadedMore.current = true;
-        setMessages((prev) => [...older, ...prev]);
-        setHasMore(older.length >= 60);
-        oldestTsRef.current = older[0].created_at;
-        older.forEach((m) => { if (m.profiles?.id) profileCacheRef.current[m.profiles.id] = m.profiles; });
-      } else {
-        setHasMore(false);
+        setMessages((prev) => mergeMessages(prev, older));
       }
+      setHasMore(older.length >= PAGE_SIZE);
     } catch { /* ignore */ }
     setLoadingMore(false);
   }
 
   // ─── Realtime 구독 + Presence ───────────────────────────────
+  // 내 계정 정보는 ref 로 읽어서, 로그인 정보가 늦게 와도 채널이 끊겼다 붙지 않게 함
   useEffect(() => {
-    const myId = profile?.id ?? user?.id ?? 'anon';
+    let retryTimer;
 
     const channel = supabase
       .channel(`room:${roomId}`)
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
-        async (payload) => {
-          const raw = payload.new;
+        async ({ new: raw }) => {
+          // 이미 확정된 메시지(내가 보낸 것 등)는 건너뜀
+          if (messagesRef.current.some((m) => m.id === raw.id && !isProvisional(m))) return;
 
-          // 프로필 캐시 우선 조회 — 없으면 DB 1회만 조회
-          let prof = profileCacheRef.current[raw.sender_id];
-          if (!prof) {
-            const { data: p } = await supabase
-              .from('profiles').select('id, nickname, avatar_url')
-              .eq('id', raw.sender_id).single();
-            if (p) { profileCacheRef.current[p.id] = p; prof = p; }
-          }
+          // 프로필·답장 정보까지 한 번의 조회로
+          let msg = null;
+          try { msg = await fetchMessageById(raw.id); } catch { /* fallback below */ }
+          if (!msg) msg = { ...raw, profiles: null, reply_to: null, partial: true };
 
-          // 답장 원본 메시지 조회
-          let replyToMsg = null;
-          if (raw.reply_to_id) {
-            const { data: rt } = await supabase
-              .from('messages')
-              .select('id, content, image_url, profiles:sender_id ( id, nickname, avatar_url )')
-              .eq('id', raw.reply_to_id)
-              .single();
-            replyToMsg = rt ?? null;
-          }
+          setMessages((prev) => mergeMessages(prev, [msg]));
 
-          const msg = { ...raw, profiles: prof, reply_to: replyToMsg };
-          setMessages((prev) => prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]);
-
-          const curId = profile?.id ?? user?.id;
-          if (prof?.id !== curId) {
+          if (raw.sender_id !== myIdRef.current) {
             const preview = raw.is_private ? '🔒 스텔스 메시지' : (raw.content || '📷 이미지');
-            addToast(`${prof?.nickname ?? '상대방'}: ${preview}`, 'message');
+            addToast(`${msg.profiles?.nickname ?? '상대방'}: ${preview}`, 'message');
           }
         }
       )
@@ -140,16 +176,43 @@ export default function ChatRoomPage() {
       })
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
-          await channel.track({ userId: myId, joinedAt: Date.now() });
+          syncNewer();   // 연결(재연결) 직후, 끊겨 있던 동안 온 메시지 채우기
+          await channel.track({ userId: myIdRef.current ?? 'anon', joinedAt: Date.now() });
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => setChannelKey((k) => k + 1), 3000);
         }
       });
 
     channelRef.current = channel;
     return () => {
+      clearTimeout(retryTimer);
       clearTimeout(presenceTimer.current);
       supabase.removeChannel(channel);
     };
-  }, [roomId, profile?.id, user?.id, addToast]);
+  }, [roomId, channelKey, syncNewer, addToast]);
+
+  // ─── 화면 복귀 / 인터넷 재연결 / 주기 확인 ─────────────────
+  useEffect(() => {
+    const onResume = () => {
+      if (document.visibilityState !== 'visible') return;
+      const st = channelRef.current?.state;
+      if (st !== 'joined' && st !== 'joining') setChannelKey((k) => k + 1);   // 끊겼으면 다시 연결
+      else syncNewer();
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('online', onResume);
+    window.addEventListener('focus', onResume);
+    const poll = setInterval(() => {
+      if (document.visibilityState === 'visible') syncNewer();
+    }, POLL_MS);
+    return () => {
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('online', onResume);
+      window.removeEventListener('focus', onResume);
+      clearInterval(poll);
+    };
+  }, [syncNewer]);
 
   // ─── 운영자 메시지 초기화 ──────────────────────────────────
   const clearLocalMessages = useCallback(() => {
@@ -157,7 +220,7 @@ export default function ChatRoomPage() {
     setHasMore(false);
     setReplyTo(null);
     setUnreadNew(0);
-    oldestTsRef.current = null;
+    draftsRef.current.clear();
   }, []);
 
   // 다른 운영자가 초기화하면 내 화면도 비움 (전체 초기화 or 이 방 초기화)
@@ -207,8 +270,10 @@ export default function ChatRoomPage() {
   }, []);
 
   // ─── 스크롤 제어 ────────────────────────────────────────────
+  const lastMsg = messages[messages.length - 1];
+  const lastId  = lastMsg?.id;
   useEffect(() => {
-    if (!messages.length) return;
+    if (!lastId) return;
     if (justLoadedMore.current) { justLoadedMore.current = false; return; }
 
     if (isInitialLoad.current) {
@@ -217,32 +282,34 @@ export default function ChatRoomPage() {
       return;
     }
 
-    const lastMsg = messages[messages.length - 1];
-    const isOwn = lastMsg?.profiles?.id === (profile?.id ?? user?.id);
+    const last = messagesRef.current[messagesRef.current.length - 1];
+    const isOwn = (last?.profiles?.id ?? last?.sender_id) === myIdRef.current;
 
     if (isNearBottom.current || isOwn) {
-      // 하단 근처이거나 내가 보낸 메시지면 항상 스크롤
       bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
       setUnreadNew(0);
     } else {
-      // 위로 스크롤 중 — NEW 카운트만 올림
-      setUnreadNew((n) => n + 1);
+      setUnreadNew((n) => n + 1);   // 위로 스크롤 중 — NEW 카운트만 올림
     }
-  }, [messages, profile?.id, user?.id]);
+  }, [lastId]);
 
   function scrollToLatest() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
     setUnreadNew(0);
   }
 
-  function jumpToMessage(id) {
-    const el = msgRefs.current[id];
+  const jumpToMessage = useCallback((id) => {
+    const el = document.getElementById(`msg-${id}`);
     if (!el) { addToast('해당 메시지가 로드되어 있지 않습니다.', 'info'); return; }
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    // 잠깐 강조 효과
     el.classList.add('ring-2', 'ring-brand-500/60', 'rounded-2xl');
     setTimeout(() => el.classList.remove('ring-2', 'ring-brand-500/60', 'rounded-2xl'), 1200);
-  }
+  }, [addToast]);
+
+  const handleReply = useCallback((m) => {
+    setReplyTo(m);
+    setTimeout(() => inputRef.current?.focus(), 50);
+  }, []);
 
   // ─── 클립보드 붙여넣기 ─────────────────────────────────────
   useEffect(() => {
@@ -262,55 +329,96 @@ export default function ChatRoomPage() {
   }
 
   // ─── 전송 ──────────────────────────────────────────────────
+  // 실제 서버 전송 (최초 전송·재전송 공용). 같은 id 라 몇 번을 시도해도 한 번만 저장됨.
+  const deliver = useCallback(async (draft) => {
+    setMessages((prev) => prev.map((m) => (m.id === draft.id ? { ...m, pending: true, failed: false } : m)));
+    try {
+      if (draft.file && !draft.imageUrl) {
+        draft.imageUrl = await uploadChatImage(draft.file, draft.senderId);
+      }
+      const sent = await sendMessage({
+        id:         draft.id,
+        roomId:     draft.roomId,
+        senderId:   draft.senderId,
+        content:    draft.content,
+        imageUrl:   draft.imageUrl,
+        isPrivate:  draft.isPrivate,
+        emojiColor: draft.emojiColor,
+        replyToId:  draft.replyToId,
+      });
+      if (sent) setMessages((prev) => mergeMessages(prev, [sent]));
+      draftsRef.current.delete(draft.id);
+      if (draft.localUrl) setTimeout(() => URL.revokeObjectURL(draft.localUrl), 10000);
+    } catch {
+      // 응답이 늦었을 뿐 실제론 저장됐다면, 실시간/주기 확인에서 자동으로 '실패'가 정상 메시지로 바뀜
+      setMessages((prev) => prev.map((m) => (m.id === draft.id && m.pending ? { ...m, pending: false, failed: true } : m)));
+    }
+  }, []);
+
   async function handleSend(e) {
     e?.preventDefault();
-    if (!text.trim() && !imagePreview) return;
+    const body  = text.trim();
+    const image = imagePreview;
+    if (!body && !image) return;
 
-    const senderId = profile?.id ?? user?.id;
+    const senderId = myId;
     if (!senderId) { addToast('사용자 정보를 불러오지 못했습니다. 새로고침해주세요.', 'error'); return; }
 
-    if (!profile) {
-      const { data: authUser } = await supabase.auth.getUser();
-      const nickname = authUser?.user?.user_metadata?.nickname
-        || authUser?.user?.email?.split('@')[0]
-        || `user_${senderId.slice(0, 6)}`;
-      await supabase.from('profiles').insert({ id: senderId, nickname }).select().single();
-    }
+    // 입력창을 '먼저' 비움 → 응답이 늦어도 엔터를 여러 번 쳐서 중복 전송되는 일이 없음
+    setText('');
+    setImagePreview(null);
+    setReplyTo(null);
+    inputRef.current?.focus();
 
-    let imageUrl = null;
-    if (imagePreview) {
-      setUploading(true);
-      try { imageUrl = await uploadChatImage(imagePreview.file, senderId); }
-      catch (err) { addToast(`이미지 업로드 실패: ${err.message}`, 'error'); setUploading(false); return; }
-      setUploading(false);
-      URL.revokeObjectURL(imagePreview.url);
-      setImagePreview(null);
-    }
+    const draft = {
+      id:         newId(),
+      roomId,
+      senderId,
+      content:    body || null,
+      file:       image?.file ?? null,
+      localUrl:   image?.url ?? null,
+      imageUrl:   null,
+      isPrivate:  privacyMode,
+      emojiColor: myBubbleColor,
+      replyToId:  replyTo?.id ?? null,
+    };
+    draftsRef.current.set(draft.id, draft);
 
-    try {
-      const sent = await sendMessage({
-        roomId, senderId,
-        content:    text.trim() || null,
-        imageUrl,
-        isPrivate:  privacyMode,
-        emojiColor: myBubbleColor,
-        replyToId:  replyTo?.id || null,
-      });
-      if (sent) {
-        if (sent.profiles?.id) profileCacheRef.current[sent.profiles.id] = sent.profiles;
-        setMessages((prev) => prev.some((m) => m.id === sent.id) ? prev : [...prev, sent]);
-      }
-      setText('');
-      setReplyTo(null);
-      inputRef.current?.focus();
-    } catch (err) { addToast(`전송 실패: ${err.message}`, 'error'); }
+    // 화면에 바로 표시 (전송 중…)
+    setMessages((prev) => mergeMessages(prev, [{
+      id:          draft.id,
+      sender_id:   senderId,
+      content:     draft.content,
+      image_url:   draft.localUrl,
+      is_private:  draft.isPrivate,
+      emoji_color: draft.emojiColor,
+      created_at:  new Date().toISOString(),
+      reply_to_id: draft.replyToId,
+      profiles:    profile ?? { id: senderId, nickname: '', avatar_url: profileEmoji },
+      reply_to:    replyTo ? { id: replyTo.id, content: replyTo.content, image_url: replyTo.image_url, profiles: replyTo.profiles } : null,
+      pending:     true,
+    }]));
+
+    deliver(draft);
   }
+
+  const handleRetry = useCallback((id) => {
+    const draft = draftsRef.current.get(id);
+    if (draft) deliver(draft);
+  }, [deliver]);
+
+  const handleDiscard = useCallback((id) => {
+    const draft = draftsRef.current.get(id);
+    if (draft?.localUrl) URL.revokeObjectURL(draft.localUrl);
+    draftsRef.current.delete(id);
+    setMessages((prev) => prev.filter((m) => m.id !== id));
+  }, []);
 
   function handleKeyDown(e) {
+    // 한글 조합 중 엔터는 무시 (마지막 글자가 한 번 더 전송되는 문제 방지)
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); }
   }
-
-  const myId = profile?.id ?? user?.id;
 
   return (
     <>
@@ -363,11 +471,13 @@ export default function ChatRoomPage() {
         {messages.map((msg) => (
           <MessageBubble
             key={msg.id}
-            ref={(el) => { if (el) msgRefs.current[msg.id] = el; else delete msgRefs.current[msg.id]; }}
             message={msg}
-            isMe={msg.profiles?.id === myId}
-            onReply={(m) => { setReplyTo(m); setTimeout(() => inputRef.current?.focus(), 50); }}
+            isMe={(msg.profiles?.id ?? msg.sender_id) === myId}
+            onReply={handleReply}
             onJumpTo={jumpToMessage}
+            onImageClick={setViewerSrc}
+            onRetry={handleRetry}
+            onDiscard={handleDiscard}
           />
         ))}
         <div ref={bottomRef} />
@@ -449,17 +559,15 @@ export default function ChatRoomPage() {
 
         <button
           type="submit"
-          disabled={uploading || (!text.trim() && !imagePreview)}
+          disabled={!text.trim() && !imagePreview}
           className="shrink-0 w-9 h-9 flex items-center justify-center rounded-xl bg-brand-600 hover:bg-brand-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
         >
-          {uploading
-            ? <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-            : <Send className="w-4 h-4" />
-          }
+          <Send className="w-4 h-4" />
         </button>
       </form>
     </div>
 
+    {viewerSrc && <ImageViewer src={viewerSrc} onClose={() => setViewerSrc(null)} />}
     <Toast toasts={toasts} />
     </>
   );

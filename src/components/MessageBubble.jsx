@@ -29,13 +29,16 @@ function Avatar({ profile, size = 'sm' }) {
   );
 }
 
-const MessageBubble = memo(forwardRef(function MessageBubble({ message, isMe, onReply, onJumpTo }, ref) {
+const MessageBubble = memo(forwardRef(function MessageBubble(
+  { message, isMe, onReply, onJumpTo, onImageClick, onRetry, onDiscard }, ref
+) {
   const [menuOpen, setMenuOpen]   = useState(false);
   const [revealed, setRevealed]   = useState(false);
   const [highlighted, setHighlighted] = useState(false);
   const menuRef = useRef(null);
 
-  const { content, image_url, is_private, emoji_color, created_at, profiles, reply_to } = message;
+  const { id, content, image_url, is_private, emoji_color, created_at, profiles, reply_to, pending, failed } = message;
+  const unsent = pending || failed;
 
   const isHidden     = is_private && !revealed;
   const bubbleBg     = isMe ? (emoji_color ?? '#1e3a5f') : (emoji_color ?? '#27272a');
@@ -64,7 +67,7 @@ const MessageBubble = memo(forwardRef(function MessageBubble({ message, isMe, on
   }, [highlighted]);
 
   function handleBubbleClick() {
-    setMenuOpen((p) => !p);
+    if (!unsent) setMenuOpen((p) => !p);   // 아직 안 보내진 메시지엔 답장 불가
     if (is_private) setRevealed((r) => !r);
   }
 
@@ -87,6 +90,7 @@ const MessageBubble = memo(forwardRef(function MessageBubble({ message, isMe, on
   return (
     <div
       ref={ref}
+      id={`msg-${id}`}
       className={`flex items-end gap-2 animate-fade-in ${isMe ? 'flex-row-reverse' : 'flex-row'} ${highlighted ? 'rounded-2xl ring-2 ring-brand-500/50' : ''} transition-all duration-300`}
     >
       <Avatar profile={profiles} />
@@ -121,7 +125,7 @@ const MessageBubble = memo(forwardRef(function MessageBubble({ message, isMe, on
 
           {/* 말풍선 */}
           <div
-            className="relative rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-md cursor-pointer"
+            className={`relative rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-md cursor-pointer transition-opacity ${unsent ? 'opacity-60' : ''}`}
             style={{ backgroundColor: bubbleBg, filter: bubbleFilter }}
             onClick={handleBubbleClick}
             onMouseLeave={() => is_private && setRevealed(false)}
@@ -144,7 +148,8 @@ const MessageBubble = memo(forwardRef(function MessageBubble({ message, isMe, on
 
             {image_url && (
               <img src={image_url} alt="첨부 이미지"
-                className="max-w-[240px] max-h-48 rounded-xl object-cover mb-1" loading="lazy" />
+                onClick={(e) => { e.stopPropagation(); onImageClick?.(image_url); }}
+                className="max-w-[240px] max-h-48 rounded-xl object-cover mb-1 cursor-zoom-in" loading="lazy" />
             )}
 
             {content && (
@@ -166,7 +171,15 @@ const MessageBubble = memo(forwardRef(function MessageBubble({ message, isMe, on
           </div>
         </div>
 
-        <span className="text-[10px] text-zinc-600 px-1">{time}</span>
+        {pending && <span className="text-[10px] text-zinc-500 px-1">전송 중…</span>}
+        {failed && (
+          <span className="text-[10px] px-1 flex items-center gap-2">
+            <span className="text-red-400">전송 실패</span>
+            <button onClick={() => onRetry?.(id)} className="text-brand-400 hover:text-brand-300 underline">다시 보내기</button>
+            <button onClick={() => onDiscard?.(id)} className="text-zinc-500 hover:text-zinc-300 underline">삭제</button>
+          </span>
+        )}
+        {!unsent && <span className="text-[10px] text-zinc-600 px-1">{time}</span>}
       </div>
     </div>
   );

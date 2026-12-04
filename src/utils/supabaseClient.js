@@ -94,17 +94,21 @@ export async function getOrCreateRoom(code, userId) {
 
 // ─── Message Helpers ───────────────────────────────────────────
 
+const MESSAGE_SELECT = `
+  id, sender_id, content, image_url, is_private, emoji_color, created_at, reply_to_id,
+  profiles:sender_id ( id, nickname, avatar_url ),
+  reply_to:reply_to_id ( id, content, image_url, profiles:sender_id ( id, nickname, avatar_url ) )
+`;
+
+const SEND_TIMEOUT_MS = 15000;
+
 /**
  * 특정 방의 최근 메시지 목록 조회 (최대 60개)
  */
 export async function fetchMessages(roomId, limit = 60, before = null) {
   let query = supabase
     .from('messages')
-    .select(`
-      id, content, image_url, is_private, emoji_color, created_at, reply_to_id,
-      profiles:sender_id ( id, nickname, avatar_url ),
-      reply_to:reply_to_id ( id, content, image_url, profiles:sender_id ( id, nickname, avatar_url ) )
-    `)
+    .select(MESSAGE_SELECT)
     .eq('room_id', roomId)
     .is('deleted_at', null)
     .order('created_at', { ascending: false })
@@ -118,29 +122,63 @@ export async function fetchMessages(roomId, limit = 60, before = null) {
 }
 
 /**
- * 메시지 전송
+ * 특정 시각 이후 메시지 조회 — 연결이 끊겼다 돌아왔을 때 놓친 메시지 채우기용
  */
-export async function sendMessage({ roomId, senderId, content, imageUrl, isPrivate, emojiColor, replyToId }) {
+export async function fetchMessagesAfter(roomId, after, limit = 100) {
   const { data, error } = await supabase
     .from('messages')
-    .insert({
-      room_id:     roomId,
-      sender_id:   senderId,
-      content:     content || null,
-      image_url:   imageUrl || null,
-      is_private:  isPrivate ?? false,
-      emoji_color: emojiColor || null,
-      reply_to_id: replyToId || null,
-    })
-    .select(`
-      id, content, image_url, is_private, emoji_color, created_at, reply_to_id,
-      profiles:sender_id ( id, nickname, avatar_url ),
-      reply_to:reply_to_id ( id, content, image_url, profiles:sender_id ( id, nickname, avatar_url ) )
-    `)
-    .single();
+    .select(MESSAGE_SELECT)
+    .eq('room_id', roomId)
+    .is('deleted_at', null)
+    .gte('created_at', after)
+    .order('created_at', { ascending: true })
+    .limit(limit);
+  if (error) throw error;
+  return data ?? [];
+}
 
+/** 메시지 1개 조회 (실시간 수신 시 프로필·답장 정보까지 한 번에) */
+export async function fetchMessageById(id) {
+  const { data, error } = await supabase
+    .from('messages')
+    .select(MESSAGE_SELECT)
+    .eq('id', id)
+    .maybeSingle();
   if (error) throw error;
   return data;
+}
+
+/**
+ * 메시지 전송
+ * id 를 클라이언트에서 미리 만들어 보내므로, 재시도해도 같은 메시지가 두 번 저장되지 않음.
+ */
+export async function sendMessage({ id, roomId, senderId, content, imageUrl, isPrivate, emojiColor, replyToId }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
+  try {
+    const { data, error } = await supabase
+      .from('messages')
+      .insert({
+        id,
+        room_id:     roomId,
+        sender_id:   senderId,
+        content:     content || null,
+        image_url:   imageUrl || null,
+        is_private:  isPrivate ?? false,
+        emoji_color: emojiColor || null,
+        reply_to_id: replyToId || null,
+      })
+      .select(MESSAGE_SELECT)
+      .abortSignal(controller.signal)
+      .single();
+
+    // 23505 = 이미 같은 id 로 저장됨 (이전 시도가 실제로는 성공) → 성공으로 처리
+    if (error?.code === '23505' && id) return await fetchMessageById(id);
+    if (error) throw error;
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ─── Admin Helpers ─────────────────────────────────────────────
